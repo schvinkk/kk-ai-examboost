@@ -45,7 +45,9 @@ async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-const BANK_COMMIT = "9f56d09cbd649f7a67fb49c9fffd7f71f74ac38e";
+// 题库/静态资源快照锁定的源码提交；与 app/version_manifest.json 的 bank_commit 保持一致，
+// 由 scripts/check_versions.py 校验。部署新快照前需同步更新本常量与清单。
+const BANK_COMMIT = "8b2e05d5da0c978da23b1987934d5268a8b61456";
 const BANK_BASE = (Deno.env.get("EXAMBOOST_BANK_BASE") ??
   "https://xiaokai-useful-box.us.ci/examboost-bank").replace(/\/$/, "");
 const BANK_FALLBACK_BASE = "https://raw.githubusercontent.com/schvinkk/kk-ai-examboost/" + BANK_COMMIT + "/app/data_bank";

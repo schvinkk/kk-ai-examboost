@@ -4,9 +4,14 @@ import random
 import re
 import threading
 from pathlib import Path
+from typing import Any, Dict
 
 import edata
 import ek12
+import etaxonomy
+
+# 知识点下拉默认每页条数（仅用于旧版 facets/v2 兼容字段；真实分页走 search_knowledge）
+KNOWLEDGE_PAGE_LIMIT = 50
 
 # 内置题库目录（随仓库分发）
 BANK_DIR_NAME = "data_bank"
@@ -49,6 +54,8 @@ class QuestionBank:
         self.k12 = ek12.K12Bank(app_dir)
         self._builtin = []
         self._index = {}
+        # 加载知识点别名表（可选文件，缺失不影响运行）
+        etaxonomy.load_aliases_json(self.app_dir / "taxonomy_aliases.json")
         self.reload_builtin()
 
     # ---------- 内置题库 ----------
@@ -184,8 +191,84 @@ class QuestionBank:
                 out["knowledge"][q["knowledge"]] = out["knowledge"].get(q["knowledge"], 0) + 1
         return out
 
+    @staticmethod
+    def _knowledge_counts(items):
+        """聚合知识点出现次数；别名经 etaxonomy 合并到规范名。"""
+        counts = {}
+        for q in items:
+            kp = etaxonomy.resolve_knowledge(q.get("knowledge") or "")["canonical"]
+            if not kp:
+                continue
+            counts[kp] = counts.get(kp, 0) + 1
+        return counts
+
+    def search_knowledge(self, q="", stage="", subject="", grade="", chapter="",
+                         limit=20, offset=0):
+        """知识点真正可检索、可分页。
+
+        返回 {items: [{knowledge, count}], total, limit, offset, has_more,
+              query, suggestions}。别名命中会归并到规范名；无结果时给出
+        相近条件建议（可用学段/科目/章节）与别名提示。
+        """
+        base = self.all_questions()
+        if stage:
+            base = [q for q in base if q.get("stage") == stage]
+        if subject:
+            base = [q for q in base if q.get("subject") == subject]
+        if grade:
+            base = [q for q in base if grade_matches(q.get("grade"), grade)]
+        if chapter:
+            base = [q for q in base if chapter == q.get("chapter", "")
+                    or chapter in q.get("chapter", "")]
+        counts = self._knowledge_counts(base)
+
+        kw = str(q or "").strip().lower()
+        matched = list(counts.items())
+        if kw:
+            def _hit(name):
+                if kw in name.lower():
+                    return True
+                for syn in etaxonomy.knowledge_synonyms(name):
+                    if kw in syn.lower():
+                        return True
+                # 反向：用户输入的是别名，也能命中规范名
+                if etaxonomy.resolve_knowledge(kw)["found"]:
+                    return etaxonomy.resolve_knowledge(kw)["canonical"] == name
+                return False
+            matched = [(k, c) for k, c in matched if _hit(k)]
+
+        matched.sort(key=lambda kv: (-kv[1], kv[0]))
+        total = len(matched)
+        offset = max(0, int(offset or 0))
+        limit = max(1, min(200, int(limit or 20)))
+        page = matched[offset:offset + limit]
+        has_more = offset + limit < total
+
+        suggestions: Dict[str, Any] = {"stages": [], "subjects": [], "chapters": [], "alias_hint": ""}
+        if total == 0:
+            # 相近条件：当前范围里实际存在的学段/科目/章节
+            for s in sorted({x.get("stage", "") for x in base if x.get("stage")}):
+                suggestions["stages"].append(s)
+            for s in sorted({x.get("subject", "") for x in base if x.get("subject")}):
+                suggestions["subjects"].append(s)
+            for c in sorted({x.get("chapter", "") for x in base if x.get("chapter")}):
+                suggestions["chapters"].append(c)
+            resolved = etaxonomy.resolve_knowledge(kw)
+            if resolved["found"]:
+                suggestions["alias_hint"] = (
+                    f"“{kw}”对应规范知识点“{resolved['canonical']}”，但当前范围内未收录该知识点。")
+            else:
+                suggestions["alias_hint"] = "未找到匹配知识点，可放宽学段/科目/章节后重试。"
+
+        return {
+            "items": [{"knowledge": k, "count": c} for k, c in page],
+            "total": total, "limit": limit, "offset": offset,
+            "has_more": has_more, "query": kw, "suggestions": suggestions,
+        }
+
     def facets_v2(self, stage="", subject="", grade="", chapter="", qtype="",
-               difficulty=0, keyword="", source_filter="", knowledge=""):
+               difficulty=0, keyword="", source_filter="", knowledge="",
+               kp_limit=0, kp_offset=0):
         """返回学段/年级/科目/章节/知识点/题型/难度的层级统计，供分步选题器。
 
         每一层只受「上一层」条件约束，例如选完学段和年级后，科目与章节只列出当前
@@ -239,10 +322,20 @@ class QuestionBank:
         out["chapters"] = _sort_dict(_aggregate(base, lambda q: q.get("chapter", "")))
         # 知识点只受年级/章节影响
         kp_items = [q for q in base if not chapter or chapter == q.get("chapter", "") or chapter in q.get("chapter", "")]
-        kp = _sort_dict(_aggregate(kp_items, lambda q: q.get("knowledge", "")))
-        # 控制返回体积：章节已定时知识点更少；否则只回前 240 个高频项（当前选中项由前端兜底保留）
-        out["knowledge"] = dict(list(kp.items())[:240])
+        kp = self._knowledge_counts(kp_items)
+        kp = dict(sorted(kp.items(), key=lambda kv: (-kv[1], str(kv[0]))))
+        # 分页：旧版响应字段 knowledge 保留为"当前页"（避免前端拿不到选项），
+        # 真实总数与分页元数据走 _knowledge_total / knowledge_* 字段。
+        kp_limit = max(1, kp_limit or KNOWLEDGE_PAGE_LIMIT)
+        kp_offset = max(0, kp_offset or 0)
+        kp_keys = list(kp.keys())
+        kp_page = kp_keys[kp_offset:kp_offset + kp_limit]
+        out["knowledge"] = {k: kp[k] for k in kp_page}
         out["_knowledge_total"] = len(kp)
+        out["knowledge_limit"] = kp_limit
+        out["knowledge_offset"] = kp_offset
+        out["knowledge_has_more"] = kp_offset + kp_limit < len(kp)
+        out["knowledge_query"] = knowledge
 
         # 题型/难度受学段+年级+科目+章节约束
         typed = [q for q in kp_items if not qtype or q.get("type") == qtype]
@@ -253,7 +346,9 @@ class QuestionBank:
         # 最终命中题量（包含知识点/关键词/来源/难度）
         final = typed
         if knowledge:
-            final = [q for q in final if knowledge in q.get("knowledge", "")]
+            target = etaxonomy.resolve_knowledge(knowledge)["canonical"]
+            final = [q for q in final if
+                     etaxonomy.resolve_knowledge(q.get("knowledge", ""))["canonical"] == target]
         if difficulty:
             final = [q for q in final if q.get("difficulty") == difficulty]
         if keyword:

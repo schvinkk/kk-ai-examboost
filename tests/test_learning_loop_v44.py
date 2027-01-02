@@ -221,7 +221,10 @@ class GradeScoreCapTests(unittest.TestCase):
 
 class PlanV44Tests(unittest.TestCase):
     def test_plan_has_daily_blocks_milestones_tips(self):
-        plan, err = server.generate_plan({"exam_date": "2027-03-01", "daily_hours": 2, "subject": "数学"})
+        # 注入固定"今天"，计划与里程碑不依赖真实系统日期（2027-01-02 距考试 2027-03-01 共 58 天）
+        plan, err = server.generate_plan({
+            "exam_date": "2027-03-01", "daily_hours": 2, "subject": "数学", "now": "2027-01-02",
+        })
         self.assertEqual(err, "")
         self.assertIsInstance(plan, dict)
         blocks = plan["daily_blocks"]
@@ -234,10 +237,75 @@ class PlanV44Tests(unittest.TestCase):
         self.assertEqual(len(plan["tips"]), 4)
 
     def test_plan_short_horizon_still_allocates_minutes(self):
-        plan, err = server.generate_plan({"exam_date": "2026-12-31", "daily_hours": 0.25, "subject": "综合"})
+        # 短周期（1 天）：注入 now=2026-12-30，考试 2026-12-31，避免测试依赖真实系统日期
+        plan, err = server.generate_plan({
+            "exam_date": "2026-12-31", "daily_hours": 0.25, "subject": "综合", "now": "2026-12-30",
+        })
         self.assertEqual(err, "")
         self.assertEqual(sum(b["minutes"] for b in plan["daily_blocks"]), 15)
         self.assertTrue(all(b["minutes"] >= 0 for b in plan["daily_blocks"]))
+
+    def test_plan_rejects_past_exam_date_under_injected_clock(self):
+        # 注入时钟后，"昨天"的考试日期必须被判为已过期，而不是误算成未来
+        plan, err = server.generate_plan({
+            "exam_date": "2026-12-30", "daily_hours": 1, "subject": "综合", "now": "2026-12-31",
+        })
+        self.assertIsNone(plan)
+        self.assertIn("已过", err)
+
+    def test_plan_future_boundary_injected_clock(self):
+        # 边界：考试当天（days_left=0）同样视为已过；次日才算未来
+        plan0, err0 = server.generate_plan({
+            "exam_date": "2026-12-31", "daily_hours": 1, "subject": "综合", "now": "2026-12-31",
+        })
+        self.assertIsNone(plan0)
+        self.assertIn("已过", err0)
+        plan1, err1 = server.generate_plan({
+            "exam_date": "2027-01-01", "daily_hours": 1, "subject": "综合", "now": "2026-12-31",
+        })
+        self.assertEqual(err1, "")
+        self.assertEqual(plan1["days_left"], 1)
+
+
+class ControllableClockTests(unittest.TestCase):
+    """回归：业务日期必须可被测试钉住，不能偷偷依赖真实系统日期。"""
+
+    def setUp(self):
+        edata.reset_now()
+
+    def tearDown(self):
+        edata.reset_now()
+
+    def test_set_now_pins_today_string(self):
+        edata.set_now("2026-12-30")
+        self.assertEqual(edata.today(), "2026-12-30")
+        self.assertEqual(edata.now_iso()[:10], "2026-12-30")
+
+    def test_reset_now_restores_system_clock(self):
+        edata.set_now("2026-12-30")
+        edata.reset_now()
+        self.assertNotEqual(edata.today(), "2026-12-30")
+
+    def test_clock_is_isolated_after_reset(self):
+        # 注入时间只影响 set_now 之后、reset_now 之前的窗口
+        edata.set_now("2020-01-01")
+        self.assertEqual(edata.today(), "2020-01-01")
+        edata.reset_now()
+        self.assertNotEqual(edata.today(), "2020-01-01")
+
+    def test_generate_plan_works_under_arbitrary_injected_date(self):
+        # 任意固定日期下都能出计划，证明用例不绑定某个真实日历窗口
+        for anchor in ("2030-05-10", "2045-11-20", "2022-07-01"):
+            edata.set_now(anchor)
+            try:
+                target = edata.now().date().replace(year=edata.now().date().year + 1)
+                plan, err = server.generate_plan({
+                    "exam_date": target.isoformat(), "daily_hours": 1.5, "subject": "综合",
+                })
+                self.assertEqual(err, "", f"anchor={anchor}")
+                self.assertGreater(plan["days_left"], 0)
+            finally:
+                edata.reset_now()
 
 
 if __name__ == "__main__":
