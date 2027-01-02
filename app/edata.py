@@ -134,12 +134,50 @@ def canonical_json(value) -> str:
     return encode(value)
 
 
+# 可控时钟：测试或可复现场景可以通过 set_now() 注入固定时间，
+# 避免业务代码/测试依赖真实系统日期。reset_now() 恢复为系统时钟。
+_CLOCK_OVERRIDE = None
+
+
+def set_now(value) -> None:
+    """注入固定时间，可为 datetime / date / 'YYYY-MM-DD' / 'YYYY-MM-DDTHH:MM:SS' 字符串。"""
+    global _CLOCK_OVERRIDE
+    if value is None:
+        reset_now()
+        return
+    if isinstance(value, str):
+        value = value.strip()
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                value = datetime.strptime(value, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError(f"无法解析的时间字符串: {value!r}")
+    elif hasattr(value, "year") and hasattr(value, "month") and hasattr(value, "day") \
+            and not hasattr(value, "hour"):
+        value = datetime(value.year, value.month, value.day)
+    _CLOCK_OVERRIDE = value
+
+
+def reset_now() -> None:
+    """清除注入时间，恢复使用系统时钟。"""
+    global _CLOCK_OVERRIDE
+    _CLOCK_OVERRIDE = None
+
+
+def now() -> datetime:
+    """返回当前时间（注入优先，否则系统时钟）。"""
+    return _CLOCK_OVERRIDE or datetime.now()
+
+
 def today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return now().strftime("%Y-%m-%d")
 
 
 def now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return now().isoformat(timespec="seconds")
 
 
 def uid(prefix: str = "id") -> str:
@@ -348,7 +386,7 @@ def build_exam_log(details, meta=None, previous=None, now=None):
     """
     meta = meta if isinstance(meta, dict) else {}
     details = [d for d in (details or []) if isinstance(d, dict)]
-    now = now or datetime.now().isoformat(timespec="seconds")
+    now = now or now_iso()
     total = len(details)
     answered = sum(1 for d in details if d.get("answered"))
     scored = [d for d in details if d.get("has_answer", True)]

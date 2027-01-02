@@ -413,7 +413,7 @@ def enrich_review_cards(cards):
     主动回忆 + FSRS 间隔重复（open-spaced-repetition FSRS 算法，MIT）：
     复习页只展示题目，先回忆再揭晓答案，自评后由 FSRS 计算下一次间隔。
     """
-    today = datetime.now().date()
+    today = edata.now().date()
     out = []
     for c in cards:
         item = dict(c)
@@ -522,7 +522,21 @@ def generate_plan(payload):
         target = datetime.strptime(exam_date, "%Y-%m-%d").date()
     except (ValueError, TypeError):
         return None, "考试日期格式应为 YYYY-MM-DD"
-    today = datetime.now().date()
+    # 可控时钟：payload 可显式传 now/today，测试用它把"今天"钉在固定日期，
+    # 计划与边界校验不依赖真实系统时间。
+    now_arg = payload.get("now") or payload.get("today")
+    if now_arg:
+        try:
+            if isinstance(now_arg, str):
+                now_dt = datetime.strptime(now_arg[:10], "%Y-%m-%d")
+            else:
+                now_dt = now_arg if hasattr(now_arg, "hour") else datetime(
+                    now_arg.year, now_arg.month, now_arg.day)
+        except (ValueError, TypeError, AttributeError):
+            return None, "now/today 参数格式应为 YYYY-MM-DD"
+    else:
+        now_dt = edata.now()
+    today = now_dt.date()
     days_left = (target - today).days
     if days_left <= 0:
         return None, "考试日期已过，请把日期改成未来某天"
@@ -805,8 +819,17 @@ class Handler(SimpleHTTPRequestHandler):
                     difficulty=_int(q.get("difficulty"), 0, 0, 3),
                     keyword=q.get("keyword", ""),
                     knowledge=q.get("knowledge", ""),
+                    kp_limit=_int(q.get("kp_limit"), eqbank.KNOWLEDGE_PAGE_LIMIT, 1, 200),
+                    kp_offset=_int(q.get("kp_offset"), 0, 0, 10 ** 9),
                     source_filter=q.get("source", "")
                     if q.get("source", "") in ("user", "builtin") else ""))
+            elif p == "/api/knowledge/search":
+                # 知识点关键词检索 + 真分页 + 空结果相近条件建议（新接口，不改动旧路由）
+                self.send_json(BANK.search_knowledge(
+                    q=q.get("q", ""), stage=q.get("stage", ""), subject=q.get("subject", ""),
+                    grade=q.get("grade", ""), chapter=q.get("chapter", ""),
+                    limit=_int(q.get("limit"), 20, 1, 200),
+                    offset=_int(q.get("offset"), 0, 0, 10 ** 9)))
             elif p == "/api/questions":
                 self.handle_questions(q)
             elif p == "/api/question":
@@ -1504,9 +1527,10 @@ class Handler(SimpleHTTPRequestHandler):
         if not target:
             self.send_json({"ok": False, "error": "没有可测试的模型，请先选择一路"})
             return
-        ok, models, err = ellm.probe_models(target["base_url"], target.get("key", ""))
+        ok, models, err, kind, _checked = ellm.probe_models(target["base_url"], target.get("key", ""))
         self.send_json({"ok": ok, "provider": target["id"], "label": target["label"],
-                        "models": models[:40], "count": len(models), "error": err})
+                        "models": models[:40], "count": len(models), "error": err,
+                        "error_kind": kind})
 
     def handle_save_llm_config(self, body):
         cfg = llm_config()

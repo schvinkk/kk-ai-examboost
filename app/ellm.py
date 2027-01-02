@@ -13,6 +13,7 @@
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -20,9 +21,26 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-TIMEOUT_CHAT = 180
-TIMEOUT_PROBE = 6
+# 超时可由环境变量覆盖；默认探测 6s，对话 120s。
+# 说明：旧版对话超时固定 180s（部分链路 240s），偏长易造成长时间等待；
+# 这里给一个可配置上限，EB_TIMEOUT_CHAT 可在 10–180s 之间调整，超出会被钳制。
+def _env_float(name, default, lo, hi):
+    try:
+        v = float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, v))
+
+
+TIMEOUT_PROBE = _env_float("EB_TIMEOUT_PROBE", 6, 2, 30)
+TIMEOUT_CHAT = _env_float("EB_TIMEOUT_CHAT", 120, 10, 180)
 MAX_RETRY_WAIT = 50
+
+# 健康状态枚举：
+#   True      探测成功，通道可用
+#   False     探测完成但不可用（见 error / error_kind）
+#   "unknown" 尚未完成探测，不能视为可用
+STATUS_UNKNOWN = "unknown"
 
 KILO_BASE = "https://ai-gateway.kilo.ai/api/v1"
 KILO_HEADERS = {
@@ -42,12 +60,13 @@ RELAY_MODEL = _os.environ.get("EB_RELAY_MODEL", "DeepSeek-V4-Flash")
 
 
 def relay_provider(key):
-    """中转站通道（走用户站内余额）。不预探测，调用失败会由 chat_chain 自动降级。"""
+    """中转站通道（走用户站内余额）。不预探测，状态为 unknown，调用失败由 chat_chain 降级。"""
     return {
         "id": "relay", "label": "小K 中转站（账号额度）",
         "desc": "登录主站后自动启用，走站内余额",
         "base_url": RELAY_BASE.rstrip("/"), "key": key, "model": RELAY_MODEL,
-        "available": True, "models": [], "error": "", "anon": False,
+        "available": STATUS_UNKNOWN, "models": [], "error": "尚未探测",
+        "error_kind": "unknown", "last_checked": 0, "anon": False,
         "headers": {}, "weight": -1,
     }
 ANON_MODELS = ["openai", "searchgpt"]
@@ -102,8 +121,40 @@ def read_ofm_settings():
     }
 
 
+def classify_error(status, data):
+    """把探测/调用结果归类到稳定的错误类别，供前端与测试判断。
+
+    返回 one of: ok / dns / tls / timeout / auth / rate_limit / http /
+    model_missing / unknown。
+    """
+    if status == 200:
+        return "ok"
+    if status == 0:
+        text = str(data or "").lower()
+        if "timeout" in text or "timed out" in text:
+            return "timeout"
+        if "name or service not known" in text or "nodename nor servname" in text or "gaierror" in text:
+            return "dns"
+        if "ssl" in text or "certificate" in text or "tls" in text:
+            return "tls"
+        return "http"
+    if status in (401, 403):
+        return "auth"
+    if status in (402, 429):
+        return "rate_limit"
+    if status == 404:
+        return "model_missing"
+    if status in (400, 404) and isinstance(data, dict):
+        msg = str(data.get("error") or "").lower()
+        if "model" in msg and ("not" in msg or "missing" in msg or "exist" in msg):
+            return "model_missing"
+    if status >= 500:
+        return "http"
+    return "unknown"
+
+
 def http_json(url, payload=None, headers=None, timeout=TIMEOUT_CHAT):
-    """返回 (status, data_or_text, retry_after_seconds)。异常不抛，交调用方回落。"""
+    """返回 (status, data_or_text, retry_after_seconds, error_kind)。异常不抛，交调用方回落。"""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
     req.add_header("Content-Type", "application/json")
@@ -115,9 +166,9 @@ def http_json(url, payload=None, headers=None, timeout=TIMEOUT_CHAT):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
             try:
-                return resp.status, json.loads(body), 0
+                return resp.status, json.loads(body), 0, "ok"
             except json.JSONDecodeError:
-                return resp.status, body, 0
+                return resp.status, body, 0, "ok"
     except urllib.error.HTTPError as e:
         detail = ""
         try:
@@ -133,9 +184,21 @@ def http_json(url, payload=None, headers=None, timeout=TIMEOUT_CHAT):
             parsed = json.loads(detail)
         except json.JSONDecodeError:
             parsed = detail
-        return e.code, parsed, ra
+        return e.code, parsed, ra, classify_error(e.code, parsed)
+    except socket.timeout:
+        return 0, "timeout", 0, "timeout"
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", e)
+        text = f"{type(reason).__name__}: {reason}"
+        if isinstance(reason, socket.timeout):
+            return 0, text, 0, "timeout"
+        if isinstance(reason, socket.gaierror):
+            return 0, text, 0, "dns"
+        if "ssl" in text.lower() or "certificate" in text.lower():
+            return 0, text, 0, "tls"
+        return 0, text, 0, "http"
     except Exception as e:
-        return 0, f"{type(e).__name__}: {e}", 0
+        return 0, f"{type(e).__name__}: {e}", 0, classify_error(0, f"{type(e).__name__}: {e}")
 
 
 def _friendly(status, msg):
@@ -153,20 +216,26 @@ def _friendly(status, msg):
 
 
 def probe_models(base_url, key="", extra_headers=None):
+    """探测 /models 清单。
+
+    返回 (ok, models, err, error_kind, last_checked)。探测失败时 ok=False，
+    绝不乐观标记可用；error_kind 取值见 classify_error。
+    """
     url = base_url.rstrip("/") + "/models"
     headers = dict(extra_headers or {})
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    status, data, _ = http_json(url, headers=headers, timeout=TIMEOUT_PROBE)
+    status, data, _, kind = http_json(url, headers=headers, timeout=TIMEOUT_PROBE)
+    last_checked = int(time.time())
     if status == 200 and isinstance(data, dict):
         ids = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
         if not ids:
             ids = [m.get("id") for m in (data.get("models") or []) if isinstance(m, dict) and m.get("id")]
-        return True, ids[:80], ""
+        return True, ids[:80], "", "ok", last_checked
     if status == 200 and isinstance(data, list):
-        return True, [str(x.get("id") if isinstance(x, dict) else x) for x in data][:80], ""
+        return True, [str(x.get("id") if isinstance(x, dict) else x) for x in data][:80], "", "ok", last_checked
     msg = data.get("error") if isinstance(data, dict) else data
-    return False, [], _friendly(status, msg)
+    return False, [], _friendly(status, msg), kind, last_checked
 
 
 def discover(custom=None):
@@ -203,20 +272,21 @@ def discover(custom=None):
             try:
                 results[k] = fut.result()
             except Exception as e:  # 单个通道探测异常不影响其他通道
-                results[k] = (False, [], _friendly(0, str(e)))
+                results[k] = (False, [], _friendly(0, str(e)), "unknown", int(time.time()))
 
     out = []
     if "custom" in results:
-        ok, models, err = results["custom"]
+        ok, models, err, kind, checked = results["custom"]
         out.append({
             "id": "custom", "label": "自定义服务", "desc": custom["base_url"],
             "base_url": custom["base_url"].rstrip("/"), "key": custom.get("api_key", ""),
             "model": custom.get("model", ""), "available": ok, "models": models,
-            "error": err, "anon": False, "headers": {}, "weight": 0,
+            "error": err, "error_kind": kind, "last_checked": checked,
+            "anon": False, "headers": {}, "weight": 0,
         })
 
     if ofm:
-        ok, models, err = results["ofm-forward"]
+        ok, models, err, kind, checked = results["ofm-forward"]
         out.append({
             "id": "ofm-forward", "label": "本机免费模型（本地转发）",
             "desc": f"dsh-our-free-model 端口 {ofm['port']}" + ("" if ofm["enabled"] else "（转发开关未开）"),
@@ -224,45 +294,54 @@ def discover(custom=None):
             "available": ok, "models": models,
             "error": "" if ok else ("请在本地转发客户端（如 dsh-our-free-model）设置里打开「本地转发」开关"
                                     if not ofm["enabled"] else err),
+            "error_kind": kind if ok else ("switch_off" if not ofm["enabled"] else kind),
+            "last_checked": checked,
             "anon": False, "headers": {}, "weight": 1,
             "switch_hint": not ofm["enabled"],
         })
 
-    ok, models, err = results["ofm-standalone"]
+    ok, models, err, kind, checked = results["ofm-standalone"]
     out.append({
         "id": "ofm-standalone", "label": "本机免费模型（独立服务）", "desc": "端口 18900",
         "base_url": "http://127.0.0.1:18900/v1", "key": standalone_key, "model": "",
-        "available": ok, "models": models, "error": err,
+        "available": ok, "models": models, "error": err, "error_kind": kind,
+        "last_checked": checked,
         "anon": False, "headers": {}, "weight": 2,
     })
 
-    # Kilo 匿名网关：主力
-    ok, all_models, err = results["kilo"]
+    # Kilo 匿名网关：探测结果如实反映，失败不再乐观标记 available=True
+    ok, all_models, err, kind, checked = results["kilo"]
     kilo_models = [m for m in all_models if ":free" in m or m.endswith("/free") or "auto" in m][:40] \
         if ok else list(KILO_MODELS)
     out.append({
         "id": "kilo", "label": "Kilo 免费网关（推荐）",
-        "desc": "无需登录、无需 Key，29 个免费模型，响应快",
+        "desc": "无需登录、无需 Key，免费模型清单以实际探测为准",
         "base_url": KILO_BASE, "key": "", "model": KILO_MODELS[0],
-        "available": True, "models": kilo_models or list(KILO_MODELS),
-        "error": "" if ok else f"清单探测失败（仍可直接调用）：{err}",
+        "available": ok, "models": kilo_models or list(KILO_MODELS),
+        "error": "" if ok else f"清单探测失败：{err}",
+        "error_kind": kind, "last_checked": checked,
         "anon": True, "headers": dict(KILO_HEADERS), "weight": 3,
     })
 
-    # Pollinations 备用
-    ok2, m2, err2 = results["anon"]
+    # Pollinations 备用：探测失败如实标记不可用
+    ok2, m2, err2, kind2, checked2 = results["anon"]
     out.append({
         "id": "anon", "label": "Pollinations 匿名池（备用）",
         "desc": "无需登录；同一网络约 45 秒 1 次，限流时会自动改用 Kilo",
         "base_url": ANON_BASE, "key": "", "model": "openai",
-        "available": True, "models": m2 or list(ANON_MODELS),
-        "error": "" if ok2 else f"清单探测失败（仍可直接调用）：{err2}",
+        "available": ok2, "models": m2 or list(ANON_MODELS),
+        "error": "" if ok2 else f"清单探测失败：{err2}",
+        "error_kind": kind2, "last_checked": checked2,
         "anon": True, "headers": {}, "weight": 4,
     })
     return out
 
 def quick_providers(custom=None):
-    """不联网的乐观候选链：让界面与首次对话零等待，后台探测完成后替换。"""
+    """未探测的乐观候选链：界面与首次对话零等待，后台探测完成后替换。
+
+    注意：尚未探测的通道 available 一律为 "unknown"，不得预先标记 True；
+    前端据此显示"检测中"，不能把未知状态当成可用。
+    """
     ofm = read_ofm_settings()
     standalone_key = (custom or {}).get("ofm_standalone_key", "")
     out = []
@@ -270,48 +349,58 @@ def quick_providers(custom=None):
         out.append({
             "id": "custom", "label": "自定义服务", "desc": custom["base_url"],
             "base_url": custom["base_url"].rstrip("/"), "key": custom.get("api_key", ""),
-            "model": custom.get("model", ""), "available": True, "models": [],
-            "error": "", "anon": False, "headers": {}, "weight": 0,
+            "model": custom.get("model", ""), "available": STATUS_UNKNOWN, "models": [],
+            "error": "正在后台检测…", "error_kind": "unknown", "last_checked": 0,
+            "anon": False, "headers": {}, "weight": 0,
         })
     if ofm:
         out.append({
             "id": "ofm-forward", "label": "本机免费模型（本地转发）",
             "desc": f"dsh-our-free-model 端口 {ofm['port']}" + ("" if ofm["enabled"] else "（转发开关未开）"),
             "base_url": ofm["base_url"], "key": ofm["key"], "model": "",
-            "available": False, "models": [], "error": "正在后台检测…",
+            "available": STATUS_UNKNOWN, "models": [], "error": "正在后台检测…",
+            "error_kind": "unknown", "last_checked": 0,
             "anon": False, "headers": {}, "weight": 1, "switch_hint": not ofm["enabled"],
         })
     out.append({
         "id": "ofm-standalone", "label": "本机免费模型（独立服务）", "desc": "端口 18900",
         "base_url": "http://127.0.0.1:18900/v1", "key": standalone_key, "model": "",
-        "available": False, "models": [], "error": "正在后台检测…",
+        "available": STATUS_UNKNOWN, "models": [], "error": "正在后台检测…",
+        "error_kind": "unknown", "last_checked": 0,
         "anon": False, "headers": {}, "weight": 2,
     })
     out.append({
         "id": "kilo", "label": "Kilo 免费网关（推荐）",
-        "desc": "无需登录、无需 Key，29 个免费模型，响应快",
+        "desc": "无需登录、无需 Key，免费模型清单以实际探测为准",
         "base_url": KILO_BASE, "key": "", "model": KILO_MODELS[0],
-        "available": True, "models": list(KILO_MODELS), "error": "",
+        "available": STATUS_UNKNOWN, "models": list(KILO_MODELS), "error": "正在后台检测…",
+        "error_kind": "unknown", "last_checked": 0,
         "anon": True, "headers": dict(KILO_HEADERS), "weight": 3,
     })
     out.append({
         "id": "anon", "label": "Pollinations 匿名池（备用）",
         "desc": "无需登录；同一网络约 45 秒 1 次，限流时会自动改用 Kilo",
         "base_url": ANON_BASE, "key": "", "model": "openai",
-        "available": True, "models": list(ANON_MODELS), "error": "",
+        "available": STATUS_UNKNOWN, "models": list(ANON_MODELS), "error": "正在后台检测…",
+        "error_kind": "unknown", "last_checked": 0,
         "anon": True, "headers": {}, "weight": 4,
     })
     return out
+
+
+def _is_available(p):
+    """available 为 True 才算可用；False / "unknown" 都不可作为默认通道。"""
+    return p.get("available") is True
 
 
 def pick_default(providers):
     # 与 discover()/chat_chain() 的优先级保持一致：用户自定义配置优先。
     for pid in ("relay", "custom", "ofm-forward", "ofm-standalone"):
         for p in providers:
-            if p["id"] == pid and p["available"]:
+            if p["id"] == pid and _is_available(p):
                 return p
     for p in sorted(providers, key=lambda x: x.get("weight", 9)):
-        if p["available"]:
+        if _is_available(p):
             return p
     return None
 
@@ -349,7 +438,7 @@ def chat(base_url, key, model, messages, temperature=0.7, timeout=TIMEOUT_CHAT,
         body = {"model": m, "messages": messages, "temperature": temperature}
         if max_tokens:
             body["max_tokens"] = int(max_tokens)
-        status, data, retry_after = http_json(base_url.rstrip("/") + "/chat/completions",
+        status, data, retry_after, _kind = http_json(base_url.rstrip("/") + "/chat/completions",
                                               body, hdr, timeout)
         if status == 200 and isinstance(data, dict):
             content = _extract_content(data)
@@ -408,6 +497,6 @@ def chat_chain(providers, messages, temperature=0.7, timeout=TIMEOUT_CHAT,
 
 
 def chain_summary(providers):
-    """给前端/日志用的一句话说明。"""
-    ready = [p["label"] for p in providers if p["available"]]
+    """给前端/日志用的一句话说明。只统计探测后确认为可用的通道。"""
+    ready = [p["label"] for p in providers if _is_available(p)]
     return "、".join(ready[:3]) if ready else "无可用通道"

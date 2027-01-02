@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "source_version": "4.5.0",
+  "taxonomy_version": "1.0.0",
+  "api_contract_version": "1.0.0",
+  "bank_commit": "8b2e05d5da0c978da23b1987934d5268a8b61456",
+  "data_snapshot": {
+    "bank_dir": "app/data_bank",
+    "k12_dir": "app/data_k12",
+    "builtin_bank_questions": 13177,
+    "k12_questions": 17856,
+    "k12_topics": 4422,
+    "k12_dependencies": 7077,
+    "total_questions": 31033,
+    "data_sha256": "3a8cb901db993d5d2eef1285ae908c464f205ec8d3e06d875f63d103dfd4b607",
+    "note": "题库/知识点快照随 bank_commit 固定；data_sha256 由 scripts/check_versions.py 对 data_bank 与 data_k12 下全部 JSON 重算校验。"
+  },
+  "key_files": [
+    "app/eqbank.py",
+    "app/ellm.py",
+    "app/etaxonomy.py",
+    "app/server.py",
+    "app/edata.py",
+    "app/taxonomy_aliases.json",
+    "supabase/functions/examboost-data/index.ts"
+  ],
+  "release_note": "本清单为机器可读版本契约；网站板块可据此渲染版本状态。真实 Supabase 部署与 AI 通道可用性不在本清单验证范围内。"
+}

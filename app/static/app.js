@@ -2317,6 +2317,20 @@ function loadHomeAdvice() {
 
 /* ---------------- AI 状态条 ---------------- */
 let providersCache = [];
+// 健康状态：true=可用，false=探测后不可用，"unknown"/其他=尚未探测
+function availStatus(p) {
+  if (p.available === true) return { cls: "ok", text: "可用" };
+  if (p.available === false) return { cls: "plain", text: "不可用" };
+  return { cls: "plain", text: "检测中" };
+}
+function availTag(p) {
+  const s = availStatus(p);
+  return `<span class="tag ${s.cls}">${s.text}</span>`;
+}
+function availErr(p) {
+  return p.error && p.available !== true
+    ? "<br>⚠️ " + esc(String(p.error).split("\n")[0].slice(0, 120)) : "";
+}
 async function refreshAiChip() {
   try {
     const d = await api("/api/ai/providers");
@@ -2345,9 +2359,9 @@ function openProviderSheet() {
   const rows = providersCache.map((p) => `
     <div class="item">
       <div class="row"><b>${esc(p.label)}</b>
-        <span class="tag ${p.available ? "ok" : "plain"}">${p.available ? "可用" : "不可用"}</span>
+        ${availTag(p)}
         ${p.anon ? '<span class="tag">免登录</span>' : ""}</div>
-      <div class="note">${esc(p.desc)}${p.error && !p.available ? "<br>⚠️ " + esc(String(p.error).split("\n")[0].slice(0, 120)) : ""}</div>
+      <div class="note">${esc(p.desc)}${availErr(p)}</div>
       <div class="acts">
         <button class="btn xs ${p.id === (window.__activeId || "") ? "" : "sec"}" onclick="chooseProvider('${p.id}')">用这一路</button>
         ${p.switch_hint ? '<span class="note">需先在当前 AI 客户端（如 DSH）设置里打开「本地转发」</span>' : ""}
@@ -2671,9 +2685,10 @@ function renderPfControls() {
     `<option value="${esc(name)}">${esc(name)}（${n} 题）</option>`).join("");
   setSelectHtml($("fKnowledge"), khtml, pf.knowledge);
   const kTotal = f._knowledge_total || kps.length;
-  $("pfKnowledgeHint").textContent = kTotal > kps.length
-    ? `共有 ${kTotal} 个知识点，下拉显示前 ${kps.length} 个高频项；想找更细的知识点，请先选章节或输入关键词。`
-    : (kps.length ? `当前范围共 ${kps.length} 个知识点，可直接选到最细。` : "");
+  const kHasMore = f.knowledge_has_more === true;
+  $("pfKnowledgeHint").textContent = kHasMore
+    ? `当前范围共 ${kTotal} 个知识点，下拉仅显示第 ${(f.knowledge_offset || 0) + 1}–${kps.length} 个；可先选章节或在关键词框输入知识点检索。`
+    : (kps.length ? `当前范围共 ${kTotal} 个知识点，可直接选到最细。` : "当前范围内暂未收录知识点，可放宽学段/科目/章节后重试。");
   // ⑥ 题型
   const types = Object.entries(f.types || {});
   let thtml = `<option value="">全部题型</option>` + types.map(([name, n]) =>
@@ -4237,10 +4252,10 @@ async function loadSettings() {
   const list = $("providerList");
   list.innerHTML = providersCache.map((p) => `
     <div class="item"><div class="row"><b>${esc(p.label)}</b>
-      <span class="tag ${p.available ? "ok" : "plain"}">${p.available ? "可用" : "不可用"}</span>
+      ${availTag(p)}
       ${cfg.active && cfg.active.id === p.id ? '<span class="tag">使用中</span>' : ""}
       ${p.anon ? '<span class="tag plain">免登录</span>' : ""}</div>
-      <div class="note">${esc(p.desc)}${p.error && !p.available ? "<br>⚠️ " + esc(String(p.error).split("\n")[0].slice(0, 120)) : ""}</div>
+      <div class="note">${esc(p.desc)}${availErr(p)}</div>
       <div class="acts"><button class="btn xs ${cfg.active && cfg.active.id === p.id ? "" : "sec"}"
         onclick="chooseProvider('${p.id}')">${cfg.active && cfg.active.id === p.id ? "正在使用" : "切换到这里"}</button></div></div>`).join("");
 
