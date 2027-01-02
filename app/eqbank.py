@@ -1,4 +1,5 @@
 """题库层：内置题库（data_bank/）+ K12 图谱题库（data_k12/）+ 用户自定义 + AI 生成，统一查询与抽题。"""
+import collections
 import json
 import random
 import re
@@ -367,6 +368,87 @@ class QuestionBank:
                 return q
         return None
 
+    # ---------- 覆盖概览（Phase 2：数据厚度可检验） ----------
+    @staticmethod
+    def _subject_hit(q, subject):
+        if not subject:
+            return True
+        if q.get("subject") == subject:
+            return True
+        if q.get("k12_subject") == subject:
+            return True
+        # 学科代码 → 规范名（K12），兼容前端传 code
+        for code, name in ek12.SUBJECTS:
+            if subject == code and q.get("subject") == name:
+                return True
+        return False
+
+    def coverage_summary(self, grade="", subject="", semester="", chapter=""):
+        """统计某一切片的题量 / 章节数 / 知识点数，并给出覆盖预警。
+
+        返回字段（只增不改既有接口）：
+        - query: 回显筛选条件
+        - questions: 命中题量
+        - chapters: 命中章节数
+        - knowledge_points: 命中知识点数
+        - questions_by_chapter: 各章节题量（章节 → 题数）
+        - warnings: 覆盖预警列表（{code, message, detail}）
+        - suggestions: 可放宽的相近条件（学段 / 年级 / 学科 / 章节）
+        """
+        pool = self.all_questions()
+        if grade:
+            pool = [q for q in pool if grade_matches(q.get("grade"), grade)]
+        if subject:
+            pool = [q for q in pool if self._subject_hit(q, subject)]
+        if semester:
+            pool = [q for q in pool if str(q.get("semester") or "").strip() == semester]
+        if chapter:
+            pool = [q for q in pool if chapter == q.get("chapter", "")
+                    or chapter in q.get("chapter", "")]
+
+        chapters = sorted({q.get("chapter", "") for q in pool if q.get("chapter")})
+        knowledge = sorted({q.get("knowledge", "") for q in pool if q.get("knowledge")})
+        by_chapter = collections.Counter(q.get("chapter", "") for q in pool if q.get("chapter"))
+        thin = sorted(((c, n) for c, n in by_chapter.items() if n < 3),
+                      key=lambda kv: (kv[1], kv[0]))
+
+        warnings = []
+        if not pool:
+            warnings.append({
+                "code": "empty_slice",
+                "message": "当前筛选条件下没有题目。",
+                "detail": "可放宽年级 / 学科 / 上下册 / 章节后重试；内置题库与 K12 题库分开统计。",
+            })
+        else:
+            if len(pool) < 20:
+                warnings.append({
+                    "code": "thin_slice",
+                    "message": f"该切片仅 {len(pool)} 题，不足以组一套 20 题的试卷。",
+                    "detail": "建议放宽到同册相邻章节，或同学段同学科的其他年级。",
+                })
+            if thin:
+                warnings.append({
+                    "code": "thin_chapter",
+                    "message": f"有 {len(thin)} 个章节题量少于 3 题，难以独立成卷。",
+                    "detail": "题量最少的章节：" + "；".join(f"{c}（{n} 题）" for c, n in thin[:5]),
+                })
+
+        suggestions = {
+            "grades": sorted({str(q.get("grade") or "") for q in pool if q.get("grade")}),
+            "subjects": sorted({q.get("subject", "") for q in pool if q.get("subject")}),
+            "chapters": chapters[:20],
+        }
+        return {
+            "query": {"grade": str(grade or ""), "subject": str(subject or ""),
+                      "semester": str(semester or ""), "chapter": str(chapter or "")},
+            "questions": len(pool),
+            "chapters": len(chapters),
+            "knowledge_points": len(knowledge),
+            "questions_by_chapter": dict(by_chapter.most_common()),
+            "warnings": warnings,
+            "suggestions": suggestions,
+        }
+
     def pick(self, filters, count=1, exclude_ids=None, shuffle=True):
         """按条件抽题。默认不重复抽（排除已答过的），抽完自动重置。"""
         pool = self.query(**filters, exclude_ids=exclude_ids)
@@ -441,6 +523,7 @@ def normalize(q, fallback_tag="q"):
         "stage": stage,
         "grade": q.get("grade") or 0,
         "chapter": str(q.get("chapter") or "").strip(),
+        "semester": str(q.get("semester") or q.get("term") or "").strip(),
         "subject": subject,
         "type": qtype,
         "knowledge": knowledge,

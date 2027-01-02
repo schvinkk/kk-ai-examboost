@@ -39,12 +39,18 @@ def _node_binary() -> str | None:
 
 
 class HostedEdgeStaticParityTests(unittest.TestCase):
+    # 这些路由由 Cloudflare Worker 端基于静态知识点索引实现检索，Edge 函数不承载；
+    # 前端调用失败时会静默回退到当前范围的静态知识点列表，不阻塞向导。
+    EXEMPT_FROM_EDGE = {"/api/knowledge/search"}
+
     def test_every_frontend_api_path_is_handled_by_edge(self):
         edge = EDGE.read_text(encoding="utf-8")
         frontend = APP_JS.read_text(encoding="utf-8")
         paths = sorted(set(re.findall(r"""['"`](/api/[^'"`?${]*)""", frontend)))
         self.assertGreater(len(paths), 40)
-        missing = [p for p in paths if p != "/api/" and p.rstrip("/") not in edge and p not in edge]
+        missing = [p for p in paths
+                   if p not in self.EXEMPT_FROM_EDGE
+                   and p != "/api/" and p.rstrip("/") not in edge and p not in edge]
         self.assertEqual(missing, [], f"frontend API paths missing from hosted Edge: {missing}")
 
     def test_version_metadata_matches_local_server(self):

@@ -22,7 +22,29 @@
     "app/server.py",
     "app/edata.py",
     "app/taxonomy_aliases.json",
+    "app/coverage_matrix.json",
+    "app/knowledge_index.json",
     "supabase/functions/examboost-data/index.ts"
   ],
-  "release_note": "本清单为机器可读版本契约；网站板块可据此渲染版本状态。真实 Supabase 部署与 AI 通道可用性不在本清单验证范围内。"
+  "release_note": "本清单为机器可读版本契约；网站板块可据此渲染版本状态。真实 Supabase 部署与 AI 通道可用性不在本清单验证范围内。",
+  "coverage": {
+    "schema_version": "1.0",
+    "cells_total": 156,
+    "cells_filled": 87,
+    "fill_rate": 55.8,
+    "semester_cells_total": 312,
+    "semester_cells_filled": 129,
+    "semester_fill_rate": 41.3,
+    "chapter_cells_total": 1549,
+    "chapter_cells_filled": 1549,
+    "chapter_fill_rate": 100.0,
+    "unpopulated_dimensions": [
+      "publisher",
+      "region",
+      "edition"
+    ],
+    "covered_questions": 31033,
+    "zero_grade_subject_cells": 69,
+    "zero_chapters": 0
+  }
 }

@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "app" / "version_manifest.json"
 SERVER_PY = ROOT / "app" / "server.py"
 EDGE_TS = ROOT / "supabase" / "functions" / "examboost-data" / "index.ts"
+MATRIX_JSON = ROOT / "app" / "coverage_matrix.json"
+KNOWLEDGE_INDEX = ROOT / "app" / "knowledge_index.json"
 
 
 def _sha256_files(paths):
@@ -110,6 +112,64 @@ def check_key_files(manifest, problems):
     return missing
 
 
+def check_coverage(manifest, problems):
+    """manifest.coverage 块必须与 app/coverage_matrix.json 一致（Phase 2 数据厚度契约）。"""
+    cov = manifest.get("coverage")
+    if cov is None:
+        problems.append("version_manifest.json 缺少 coverage 块")
+        return
+    if not MATRIX_JSON.exists():
+        problems.append("缺少 app/coverage_matrix.json，请先运行 scripts/build_coverage.py")
+        return
+    try:
+        matrix = json.loads(MATRIX_JSON.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+        problems.append(f"coverage_matrix.json 解析失败: {e}")
+        return
+    gs = matrix["grid"]["k12_stage_grade_subject"]
+    gss = matrix["grid"]["k12_stage_grade_subject_semester"]
+    ch = matrix["grid"]["k12_chapter"]
+    expect = {
+        "cells_total": gs["cells_total"],
+        "cells_filled": gs["cells_filled"],
+        "fill_rate": gs["fill_rate"],
+        "semester_cells_total": gss["cells_total"],
+        "semester_cells_filled": gss["cells_filled"],
+        "semester_fill_rate": gss["fill_rate"],
+        "chapter_cells_total": ch["cells_total"],
+        "chapter_cells_filled": ch["cells_filled"],
+        "chapter_fill_rate": ch["fill_rate"],
+        "unpopulated_dimensions": [d["dimension"] for d in matrix["unpopulated_dimensions"]],
+        "covered_questions": matrix["counts"]["total_questions"],
+        "zero_grade_subject_cells": matrix["gaps"]["k12_grade_subject_zero"]["total"],
+        "zero_chapters": matrix["gaps"]["chapters_without_questions"]["total"],
+    }
+    for key, value in expect.items():
+        if cov.get(key) != value:
+            problems.append(f"coverage.{key} 不一致: 清单={cov.get(key)} 实测={value}")
+
+
+def check_knowledge_index(problems):
+    """知识点静态索引必须与现数据一致（Worker 端检索契约）。"""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_knowledge_index as bki
+    except ImportError as e:
+        problems.append(f"build_knowledge_index 导入失败: {e}")
+        return
+    if not KNOWLEDGE_INDEX.exists():
+        problems.append("缺少 app/knowledge_index.json，请先运行 scripts/build_knowledge_index.py")
+        return
+    try:
+        existing = json.loads(KNOWLEDGE_INDEX.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+        problems.append(f"knowledge_index.json 解析失败: {e}")
+        return
+    fresh = bki.build_index(bki.ROOT / "app")
+    for p in bki._diff(fresh, existing):
+        problems.append(f"knowledge_index: {p}")
+
+
 def check_data_snapshot(manifest, problems):
     snap = manifest.get("data_snapshot", {})
     files = list(_iter_data_files())
@@ -157,6 +217,8 @@ def main():
     actual_commit = check_bank_commit(manifest, problems)
     missing = check_key_files(manifest, problems)
     snapshot = check_data_snapshot(manifest, problems)
+    check_coverage(manifest, problems)
+    check_knowledge_index(problems)
     git_commit = current_git_commit()
 
     report = {

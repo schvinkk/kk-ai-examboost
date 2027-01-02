@@ -57,6 +57,18 @@ One local-first study engine covering primary school through graduate and civil-
 - **Learning reports**: levels/XP, 14-day trend chart, subject accuracy, error-cause distribution, 8 achievements and Markdown export, in student and parent views.
 - **Smart paper blueprints**: recommend blueprints from real question-type distribution for the selected stage/subject; edit rows, scores and counts; clear missing-question hints.
 
+### How much does the bank actually cover
+
+> Figures are recomputed from `app/coverage_matrix.json` by `scripts/build_coverage.py`; see
+> "Coverage matrix" in `docs/TAXONOMY.md` and the full report in `docs/COVERAGE_MATRIX.md`.
+> Total question count alone does not mean every grade / subject / chapter has enough questions.
+
+- **Total**: 31,033 questions (17,856 K-12 graph questions + 13,177 built-in); 4,422 K-12 knowledge nodes, each with at least 1 question today.
+- **Grade × subject cells** (K-12, grades 1–12 × 13 subjects, 156 cells): 87 filled, **55.8%** fill rate; **69** grade × subject cells currently have 0 questions (mostly middle-school subjects in early primary grades).
+- **Grade × subject × semester cells** (312 cells): 129 filled, **41.3%** fill rate.
+- **Chapter cells** (1,549 chapters): 1,549 filled, **100.0%** (≥1 question counts as filled; per-chapter depth is in `questions_by_chapter`).
+- **Unpopulated dimensions**: publisher, region, textbook edition / revision batch — the data carries none of these fields, so fill rate is honestly recorded as 0%; filling them requires licensed textbook catalogs, local exam syllabi and other external data.
+
 ### AI capabilities
 - **Tutoring chat**, **photo/text question search** (OCR → exact bank match → step-by-step AI solution tied to knowledge points), **question generation from materials** with per-item provenance, **knowledge-point review sheets**, **grading center 2.0** (line-based paste or multi-image OCR; subject / strictness / total score / AI-or-offline-rule engine; deterministic local rule fallback when AI is unavailable or skips an item; teacher override correct/partial/wrong and custom score input with live recalculation; error distribution, weak knowledge points, add-all-to-mistakes, printable report), **variant questions**, **AI paper generation** and **paper-template recognition**.
 - Settings support custom OpenAI-compatible endpoints, connection tests, provider switching, QR-code setup and config import/export.

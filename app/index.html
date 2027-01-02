@@ -160,7 +160,12 @@
         <div class="pw-section">
           <div class="pw-sec-title"><span>② 再挑内容和题型</span><small>可以精确到某一个知识点，也可以只设关键词</small></div>
           <div class="grid c2">
-            <div><label>具体知识点（可选）</label><select id="fKnowledge"><option value="">全部知识点</option></select></div>
+            <div>
+              <label>具体知识点（可选）</label>
+              <select id="fKnowledge"><option value="">全部知识点</option></select>
+              <input id="fKnowledgeKw" class="mt8" placeholder="输入关键词检索知识点，如：分数、容斥、光合作用" autocomplete="off">
+              <button type="button" id="fKnowledgeMore" class="mt8" hidden>加载更多</button>
+            </div>
             <div><label>题型</label><select id="fType"><option value="">全部题型</option></select></div>
           </div>
           <div class="pw-field">
