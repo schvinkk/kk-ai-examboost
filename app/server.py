@@ -830,6 +830,11 @@ class Handler(SimpleHTTPRequestHandler):
                     grade=q.get("grade", ""), chapter=q.get("chapter", ""),
                     limit=_int(q.get("limit"), 20, 1, 200),
                     offset=_int(q.get("offset"), 0, 0, 10 ** 9)))
+            elif p == "/api/coverage":
+                # 切片覆盖概览：题量 / 章节数 / 知识点数 / 覆盖预警（新接口，不改动旧路由）
+                self.send_json(BANK.coverage_summary(
+                    grade=q.get("grade", ""), subject=q.get("subject", ""),
+                    semester=q.get("semester", ""), chapter=q.get("chapter", "")))
             elif p == "/api/questions":
                 self.handle_questions(q)
             elif p == "/api/question":
@@ -1774,27 +1779,67 @@ class Handler(SimpleHTTPRequestHandler):
         subject = str(body.get("subject") or "").strip()
         stage = str(body.get("stage") or "").strip()
         grade_spec = str(body.get("grade") or "").strip()
-        seed = body.get("seed") or None
-        blueprint = epaper.normalize_blueprint(body.get("blueprint"), stage or "通用")
+        semester = str(body.get("semester") or "").strip()
         chapter = str(body.get("chapter") or "").strip()
         knowledge = str(body.get("knowledge") or "").strip()
         difficulty = _int(body.get("difficulty"), 0, 0, 3)
+        seed = body.get("seed") or None
+        coverage_aware = str(body.get("coverage_aware", False)).lower() in ("1", "true", "yes", "on")
+        blueprint = epaper.normalize_blueprint(body.get("blueprint"), stage or "通用")
         pool = BANK.all_questions()
         if subject:
-            pool = [q for q in pool if q["subject"] == subject]
+            pool = [q for q in pool if q["subject"] == subject or q.get("k12_subject") == subject]
         if stage:
             pool = [q for q in pool if q["stage"] == stage]
         if grade_spec:
             pool = [q for q in pool if eqbank.grade_matches(q.get("grade"), grade_spec)]
+        if semester:
+            pool = [q for q in pool if str(q.get("semester") or "").strip() == semester]
         if chapter:
             pool = [q for q in pool if chapter == q.get("chapter", "") or chapter in q.get("chapter", "")]
         if knowledge:
             pool = [q for q in pool if knowledge in q.get("knowledge", "")]
         if difficulty:
             pool = [q for q in pool if q.get("difficulty") == difficulty]
-        sections, missing = epaper.assemble_from_bank(blueprint, pool, seed=seed)
+
+        required = sum(s["count"] for s in blueprint)
+        strict = coverage_aware
+        sections, missing = epaper.assemble_from_bank(blueprint, pool, seed=seed, strict=strict)
+
+        warnings = []
+        if coverage_aware:
+            if not pool:
+                warnings.append({
+                    "code": "empty_slice",
+                    "message": "当前章节 / 上下册 / 学科范围内没有题目，未返回范围外题目。",
+                    "detail": "可尝试去掉章节限制，或放宽到同学段同学科的其他年级。",
+                })
+            elif len(pool) < required:
+                warnings.append({
+                    "code": "thin_slice",
+                    "message": f"范围内仅 {len(pool)} 题，蓝图需要 {required} 题，缺口 {required - len(pool)} 题。",
+                    "detail": "建议放宽到同册相邻章节，或同学段同学科的其他年级；未自动补入不相关题目。",
+                })
+            for m in missing:
+                warnings.append({
+                    "code": "section_short",
+                    "message": f"大题「{m['section']}」缺 {m['need']} 题（题型 {m['type']}）。",
+                    "detail": "可放宽章节 / 上下册 / 年级后重试。",
+                })
+            # 放宽建议：在同学科同学段范围内，列出其他可用章节与年级
+            wider = BANK.coverage_summary(grade=grade_spec, subject=subject, semester=semester)
+            suggest_widen = {
+                "other_chapters": [c for c in wider["suggestions"]["chapters"] if c != chapter][:10],
+                "other_grades": wider["suggestions"]["grades"],
+                "note": "放宽顺序：先去掉章节限制 → 同册相邻章节 → 同学段同学科其他年级。",
+            }
+        else:
+            suggest_widen = {}
+
         meta = {"title": title, "subject": subject or "混合科目", "stage": stage or "混合学段",
                 "grade": str(body.get("grade_label") or grade_spec or ""),
+                "semester": semester,
+                "chapter": chapter,
                 "duration": _int(body.get("duration"), 90, 20, 300),
                 "created": edata.now_iso(), "source": "题库抽取",
                 "show_source": True, "include_answers": True,
@@ -1804,7 +1849,11 @@ class Handler(SimpleHTTPRequestHandler):
                         sum(len(s["questions"]) for s in sections),
                         "score": sum(q.get("score", 0) for s in sections
                                      for q in s["questions"]),
-                        "missing": missing})
+                        "missing": missing,
+                        "warnings": warnings,
+                        "coverage": {"pool_size": len(pool), "required": required,
+                                     "strict": strict},
+                        "suggest_widen": suggest_widen})
 
     def handle_save_paper(self, body):
         """把生成/组装好的试卷落库（元数据 + HTML）。"""

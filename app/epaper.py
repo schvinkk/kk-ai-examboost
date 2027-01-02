@@ -132,12 +132,15 @@ def _is_choice(q):
     return len(q.get("options") or []) >= 2
 
 
-def _type_candidates(pool, typ):
+def _type_candidates(pool, typ, strict=False):
     """按题型语义挑候选：精确题型 → 智能归类（选择/判断/填空/主观）→ 子串 → 整池兜底。
 
     真实题库的题型叫「言语理解」「数量关系」「单项选择题」「cloze」…… 老师写蓝图时
     只会写「选择题 / 填空题 / 解答题」。旧实现只做精确匹配，导致考公/考研卷面空白。
     这里做语义归类，保证默认蓝图一定能组出题。
+
+    strict=True（覆盖感知组卷）时不做整池兜底：候选只在当前筛选范围内挑，
+    避免静默返回不相关题目。
     """
     typ = str(typ or "").strip()
     if not typ:
@@ -162,22 +165,25 @@ def _type_candidates(pool, typ):
         cats = []
     if cats:
         return cats
+    if strict:
+        return []
     # 最终兜底：整池都能用，避免「蓝图题型名和题库对不上 → 整卷 0 题」
     return list(pool)
 
 
-def assemble_from_bank(blueprint, pool, seed=None):
+def assemble_from_bank(blueprint, pool, seed=None, strict=False):
     """从统一格式题库池抽题组卷。返回 (sections, missing)。
 
     - 题型语义归类（见 _type_candidates），默认蓝图对任意题库都能出题
     - 跨大题去重，同一道题不会在一张卷子里出现两次
     - 不修改传入的题目对象（复制后写 score）
+    - strict=True 时候选不做整池兜底；缺题只记入 missing，不返回范围外题目
     """
     rng = random.Random(seed)
     sections, missing = [], []
     taken_ids, taken_stems = set(), set()
     for sec in blueprint:
-        cands = [q for q in _type_candidates(pool, sec["type"])]
+        cands = [q for q in _type_candidates(pool, sec["type"], strict=strict)]
         if "选择" in str(sec["type"]) or sec["type"] == "选择题":
             cands = [q for q in cands if _is_choice(q)] + [q for q in cands if not _is_choice(q)]
         rng.shuffle(cands)

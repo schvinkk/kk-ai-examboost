@@ -139,6 +139,7 @@ class K12Bank:
             "topicId": q.get("topicId", ""),
             "grade": grade,
             "chapter": t.get("chapter", ""),
+            "semester": t.get("semester", ""),
             "k12_subject": code,
         }
 

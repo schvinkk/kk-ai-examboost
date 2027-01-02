@@ -64,3 +64,51 @@
   `CREDITS.md`、`PROVENANCE.md` 与 `app/data_k12/DATA-SOURCE.md`。
 - 本规范不引入新的付费依赖；所有归一化与别名查询均为纯标准库离线计算。
 - 题库实际覆盖率（各年级 / 版本 / 章节是否有足够题目）需另行统计，不能用总题量代替。
+
+## 7. 覆盖矩阵口径
+
+> 实现：`scripts/coverage_matrix.py`；机读产物：`app/coverage_matrix.json`；
+> 人读报告：`docs/COVERAGE_MATRIX.md`。以下口径供外部复算，数字一律以 JSON 产物为准。
+
+### 7.1 数据来源与 join
+
+- **K12 题目**：扫描 `app/data_k12/questions/*.json`（`index.json` 是清单，不计入题目）。
+  题目本身只有 `topicId`，年级 / 上下册 / 章节 / 知识点名称通过 `topicId`
+  与 `app/data_k12/topics.json` join 得到；学科由题目文件名（学科代码）映射。
+- **内置题库**：扫描 `app/data_bank/*.json`，字段自成体系（学段 / 学科 / 题型 /
+  知识点等直接来自记录）。内置题库与 K12 **分开统计**，不混入 K12 的年级 × 学科格子。
+- 学段由年级推导：1–6 小学，7–9 初中，10–12 高中（与 `ek12.STAGE_OF_GRADE` 同口径）。
+
+### 7.2 维度填充率
+
+每个维度的填充率 = 该维度有值题数 / 总题数。空串、`0`、空列表均计为未填充。
+统计维度：`stage`（学段）、`grade`（年级）、`subject`（学科）、`semester`（上下册）、
+`chapter`（章节）、`knowledge`（知识点）、`type`（题型）、`difficulty`（难度）。
+
+### 7.3 交叉格子
+
+- **学段 × 年级 × 学科**（K12）：宇宙为年级 1–12 × 13 个 K12 学科；
+  格子内有 ≥1 题计为已填充。
+- **学段 × 年级 × 学科 × 上下册**（K12）：在上述宇宙上再乘 `上 / 下`；有 ≥1 题计为已填充。
+- **章节格子**：宇宙为 `topics.json` 出现过的全部章节；该章节下有 ≥1 题即计为已填充。
+
+### 7.4 缺口口径
+
+- **0 题年级 × 学科格子**：上述年级 × 学科宇宙中题量为 0 的格子，逐条列出。
+- **无题目章节**：按章节聚合 `topics.json`，该章节下没有任何题目即计入缺口；
+  产物给出总数与 Top 100。
+- **无题目知识点**：`topics.json` 中存在但没有题目的知识点节点计数。
+
+### 7.5 暂未覆盖的维度
+
+`publisher`（教材出版社）、`region`（地区）、`edition`（教材修订批次 / 版本年份）
+在现有数据中完全不存在，矩阵如实标记为 `unpopulated`、填充率 0%，不做估算或编造；
+补齐所需的外部数据类型见 `coverage_matrix.json` 对应条目。
+
+### 7.6 复算方式
+
+```bash
+python3 scripts/build_coverage.py          # 重算并刷新 matrix / manifest
+python3 scripts/build_coverage.py --check # 校验 matrix 与 manifest 一致
+```
+
