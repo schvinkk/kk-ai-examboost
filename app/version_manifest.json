@@ -23,6 +23,7 @@
     "app/edata.py",
     "app/taxonomy_aliases.json",
     "app/coverage_matrix.json",
+    "app/knowledge_index.json",
     "supabase/functions/examboost-data/index.ts"
   ],
   "release_note": "本清单为机器可读版本契约；网站板块可据此渲染版本状态。真实 Supabase 部署与 AI 通道可用性不在本清单验证范围内。",

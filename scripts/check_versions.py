@@ -26,6 +26,7 @@ MANIFEST = ROOT / "app" / "version_manifest.json"
 SERVER_PY = ROOT / "app" / "server.py"
 EDGE_TS = ROOT / "supabase" / "functions" / "examboost-data" / "index.ts"
 MATRIX_JSON = ROOT / "app" / "coverage_matrix.json"
+KNOWLEDGE_INDEX = ROOT / "app" / "knowledge_index.json"
 
 
 def _sha256_files(paths):
@@ -148,6 +149,27 @@ def check_coverage(manifest, problems):
             problems.append(f"coverage.{key} 不一致: 清单={cov.get(key)} 实测={value}")
 
 
+def check_knowledge_index(problems):
+    """知识点静态索引必须与现数据一致（Worker 端检索契约）。"""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_knowledge_index as bki
+    except ImportError as e:
+        problems.append(f"build_knowledge_index 导入失败: {e}")
+        return
+    if not KNOWLEDGE_INDEX.exists():
+        problems.append("缺少 app/knowledge_index.json，请先运行 scripts/build_knowledge_index.py")
+        return
+    try:
+        existing = json.loads(KNOWLEDGE_INDEX.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+        problems.append(f"knowledge_index.json 解析失败: {e}")
+        return
+    fresh = bki.build_index(bki.ROOT / "app")
+    for p in bki._diff(fresh, existing):
+        problems.append(f"knowledge_index: {p}")
+
+
 def check_data_snapshot(manifest, problems):
     snap = manifest.get("data_snapshot", {})
     files = list(_iter_data_files())
@@ -196,6 +218,7 @@ def main():
     missing = check_key_files(manifest, problems)
     snapshot = check_data_snapshot(manifest, problems)
     check_coverage(manifest, problems)
+    check_knowledge_index(problems)
     git_commit = current_git_commit()
 
     report = {

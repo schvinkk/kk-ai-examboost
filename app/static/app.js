@@ -115,7 +115,7 @@ const SUPABASE_DATA_ROUTES = new Set([
   "/api/paper/from-template", "/api/paper/recognize-template", "/api/templates/delete",
   "/api/answer", "/api/answer-batch", "/api/exam/logs",
   "/api/mistakes", "/api/mistakes/clear", "/api/mistakes/delete", "/api/mistakes/update",
-  "/api/review", "/api/review/submit", "/api/knowledge", "/api/plan", "/api/stats",
+  "/api/review", "/api/review/submit", "/api/knowledge", "/api/knowledge/search", "/api/plan", "/api/stats",
   "/api/checkin", "/api/notes", "/api/notes/delete", "/api/profile", "/api/reset",
   "/api/fsrs/status",
   "/api/sources", "/api/sources/delete", "/api/sources/hub", "/api/pan-search",
@@ -2385,6 +2385,9 @@ let pf = {
   difficulty: 0, keyword: "", count: 10, mode: "random", _goalTried: false, initialized: false,
 };
 let pfFacets = null, pfReqSeq = 0, pfKeywordTimer = null, pfBound = false;
+// 知识点关键词检索状态：走 /api/knowledge/search，接口不可用时回退静态知识点列表
+let kpSearch = { q: "", offset: 0, items: [], hasMore: false, active: false, timer: null, reqSeq: 0 };
+const KP_SEARCH_LIMIT = 20;
 const PF_KEY = "eb_practice_scope_v1";
 
 function pfFilterParams() {
@@ -2538,6 +2541,16 @@ function ensurePfBound() {
     pf.knowledge = $("fKnowledge").value;
     savePfState(); await refreshPfFacets();
   };
+  // 知识点关键词检索：输入防抖即搜，失败自动回落静态列表；「加载更多」追加下一页
+  $("fKnowledgeKw").oninput = () => {
+    clearTimeout(kpSearch.timer);
+    kpSearch.timer = setTimeout(() => searchKnowledge(true), 320);
+  };
+  $("fKnowledgeKw").onchange = () => {
+    clearTimeout(kpSearch.timer);
+    searchKnowledge(true);
+  };
+  $("fKnowledgeMore").onclick = () => searchKnowledge(false);
   $("fType").onchange = async () => {
     pf.type = $("fType").value;
     savePfState(); await refreshPfFacets();
@@ -2601,6 +2614,7 @@ async function refreshPfFacets() {
   const f = await api("/api/facets/v2" + (qs ? "?" + qs : ""));
   if (seq !== pfReqSeq || !f || f.error) return;
   pfFacets = f;
+  resetKnowledgeSearch();
   let changed = false;
   if (pf.stage && !(pf.stage in (f.stages || {}))) { pf.stage = ""; changed = true; }
   if (!["小学", "初中", "高中"].includes(pf.stage) && pf.grade) { pf.grade = ""; changed = true; }
@@ -2610,6 +2624,73 @@ async function refreshPfFacets() {
   if (changed) { return refreshPfFacets(); }
   renderPfControls();
   savePfState();
+}
+
+// 清空关键词检索状态（不清静态知识点下拉，由 renderPfControls 负责渲染）
+function resetKnowledgeSearch() {
+  kpSearch = { q: "", offset: 0, items: [], hasMore: false, active: false, timer: null, reqSeq: kpSearch.reqSeq };
+  const kw = $("fKnowledgeKw"); if (kw) kw.value = "";
+  const more = $("fKnowledgeMore"); if (more) more.hidden = true;
+}
+
+// 静默回落：接口 404 / 非 JSON / error 字段时，退回当前范围的静态知识点列表，不报错、不阻塞向导
+function restoreStaticKnowledge() {
+  resetKnowledgeSearch();
+  if (!pfFacets) return;
+  const kps = Object.entries(pfFacets.knowledge || {});
+  const khtml = `<option value="">全部知识点</option>` + kps.map(([name, n]) =>
+    `<option value="${esc(name)}">${esc(name)}（${n} 题）</option>`).join("");
+  setSelectHtml($("fKnowledge"), khtml, pf.knowledge);
+  const kTotal = pfFacets._knowledge_total || kps.length;
+  const kHasMore = pfFacets.knowledge_has_more === true;
+  $("pfKnowledgeHint").textContent = kHasMore
+    ? `当前范围共 ${kTotal} 个知识点，下拉仅显示第 ${(pfFacets.knowledge_offset || 0) + 1}–${kps.length} 个；可先选章节或在关键词框输入知识点检索。`
+    : (kps.length ? `当前范围共 ${kTotal} 个知识点，可直接选到最细。` : "当前范围内暂未收录知识点，可放宽学段/科目/章节后重试。");
+}
+
+function renderKnowledgeSearchHint(data, shown) {
+  const sug = data.suggestions || {};
+  const total = Number(data.total || shown);
+  const hit = Array.isArray(data.items) && data.items.length > 0;
+  let parts = [hit
+    ? `关键词「${data.query || kpSearch.q}」命中 ${total} 个知识点，已显示 ${shown} 个。`
+    : `未检索到「${data.query || kpSearch.q}」相关知识点。`];
+  if (sug.alias_hint) parts.push(String(sug.alias_hint));
+  const relaxed = [].concat(
+    Array.isArray(sug.stages) && sug.stages.length ? ["学段：" + sug.stages.join("、")] : [],
+    Array.isArray(sug.subjects) && sug.subjects.length ? ["科目：" + sug.subjects.join("、")] : [],
+    Array.isArray(sug.chapters) && sug.chapters.length ? ["章节：" + sug.chapters.join("、")] : []
+  );
+  if (relaxed.length) parts.push("可放宽到 " + relaxed.join("；") + " 再试。");
+  $("pfKnowledgeHint").textContent = parts.join(" ");
+}
+
+// 调 /api/knowledge/search 做知识点检索；reset=true 翻第一页，false 追加「加载更多」下一页
+async function searchKnowledge(reset) {
+  const kw = $("fKnowledgeKw");
+  const q = (kw && kw.value || "").trim();
+  if (!q) { restoreStaticKnowledge(); return; }
+  const seq = ++kpSearch.reqSeq;
+  if (reset) { kpSearch.offset = 0; kpSearch.items = []; kpSearch.hasMore = false; }
+  kpSearch.active = true; kpSearch.q = q;
+  const params = new URLSearchParams({ q, limit: String(KP_SEARCH_LIMIT), offset: String(kpSearch.offset) });
+  if (pf.stage) params.set("stage", pf.stage);
+  if (pf.subject) params.set("subject", pf.subject);
+  if (pf.grade) params.set("grade", pf.grade);
+  if (pf.chapter) params.set("chapter", pf.chapter);
+  const data = await api("/api/knowledge/search?" + params.toString());
+  if (seq !== kpSearch.reqSeq) return;
+  // 回落：404 / 非 JSON / error 字段 / 缺 items 时退回静态列表
+  if (!data || data.error || !Array.isArray(data.items)) { restoreStaticKnowledge(); return; }
+  const items = reset ? data.items : kpSearch.items.concat(data.items);
+  kpSearch.items = items;
+  kpSearch.hasMore = data.has_more === true;
+  kpSearch.offset += KP_SEARCH_LIMIT;
+  const opts = items.map((it) =>
+    `<option value="${esc(it.knowledge)}">${esc(it.knowledge)}（${it.count || 0} 题）</option>`).join("");
+  setSelectHtml($("fKnowledge"), `<option value="">全部知识点</option>` + opts, pf.knowledge);
+  $("fKnowledgeMore").hidden = !kpSearch.hasMore;
+  renderKnowledgeSearchHint(data, items.length);
 }
 
 function setSelectHtml(sel, html, value) {
